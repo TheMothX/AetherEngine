@@ -4942,6 +4942,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             OriginRequestBudget.shared.noteAccepted(for: requestURL())
             OriginRequestBudget.shared.noteAccepted(for: url)
             OriginRequestBudget.shared.noteLiveAccepted(for: url)  // CRIVID FORK: closes a refusal round
+            // CRIVID FORK (CrividDeadSource): a held text 2xx that was media is an accepted answer, so it
+            // clears the dead stamp too, with the same guards as `persistentReceivedResponse` (Opus 28.11, 3).
+            winCond.lock()
+            let current = generation == connGeneration && !isClosed
+            winCond.unlock()
+            if isLive, current { CrividDeadSource.clear(url) }
             if !body.isEmpty { appendPersistentData(body, generation: generation) }
             return
         }
