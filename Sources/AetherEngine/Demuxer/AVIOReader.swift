@@ -3054,6 +3054,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             if refusal.giveUp {
                 EngineLog.emit("[AVIOReader] \(label) reconnect exhausted at offset \(frontier) status=\(status) (\(refusal.streakDescription))\(isLive ? " [live source lost]" : "")", category: .demux)
                 emitNetworkPhase(.exhausted)   // ladder spent; the reopen owns recovery, the source is still down (#410)
+                // CRIVID FORK: a live source that never gave a byte and said 404/410 is gone, see CrividDeadSource.
+                if isLive, !isClosed, totalRead == 0, frontier == 0 { CrividDeadSource.note(url, status: status) }
                 if isLive {
                     return totalRead > 0 ? Int32(totalRead) : FFmpegErr.eio
                 }
@@ -4794,6 +4796,17 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // from byte 0 (silent corruption). Reject it. Live is exempt: transcode
         // reconnect legitimately answers 200 with "from now".
         let requestedOffset = (generation == connGeneration) ? connRequestedOffset : 0
+        // CRIVID FORK (CrividDeadSource): stamp at the FIRST 404/410 at byte 0 of a live source, not only
+        // when the ladder gives up: a host whose own open watchdog fires first must still see it. An
+        // accepted live answer clears it, with the same guards, so a late 200 from an old generation or
+        // a closed reader cannot wipe a new opening's stamp. A live text 2xx is not an answer yet (AE#925).
+        if isLive, generation == connGeneration, !isClosed {
+            if requestedOffset == 0, CrividDeadSource.isDeadStatus(status) {
+                CrividDeadSource.note(url, status: status)
+            } else if isOK, !Self.isLiveTextNoticeCandidate(http) {
+                CrividDeadSource.clear(url)
+            }
+        }
         // Audit DMX-101: the cold open asked for a bounded range at byte 0. A 200 whose body is not
         // that range is an origin that cannot address bytes, and this connection is abandoned at the
         // head: nothing below may adopt its Content-Length as a size the persistent reader could

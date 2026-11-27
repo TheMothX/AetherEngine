@@ -55,3 +55,22 @@ stamped at the accept, and a public static function returns how many fell within
 with several refusals in a row is one round. A text notice's 2xx is not the accept that closes a round.
 The Crivid player tells the user the account is in use after three rounds within 120 s of the channel
 showing a picture. The tests are in `Tests/AetherEngineTests/CrividLiveDenialRoundTests.swift`.
+
+### 4. The host can ask whether a live source answered "not found" (4 November 2026, carried to 7.76.0 27 November 2026)
+
+`Sources/AetherEngine/Demuxer/AVIOReader.swift` (calls to `CrividDeadSource.note` in
+`persistentReceivedResponse` at the first 404/410 at byte 0 and where `readPersistent` gives up, and to
+`CrividDeadSource.clear` when a live answer is accepted, each only for the reader's current connection
+and while it is open) and the new `Sources/AetherEngine/AetherEngine+CrividDeadSource.swift`
+(`CrividDeadSource`):
+
+A live source that answers 404 or 410 before a single byte arrives fails its open typed in 7.76.0
+(`sourceRefused` with the status), but the host's own open watchdog can fire before that failure is
+published, and a host that hands the URL to a second player then hands it a channel that does not
+exist. The reader stamps the exact URL with that status at the first such answer at byte 0 and when it
+gives up on a live source with nothing read, clears the stamp when a live answer is accepted (a live
+text 2xx is not an answer until its body is read, AE#925), and the host can ask for it within a window.
+403 is left out, an Xtream panel at its cap answers 403 to a fresh connection that is accepted moments
+later. The Crivid player uses it to skip its second player for such a channel. Accepted cost: one
+404/410 at byte 0 with no accepted answer after it is enough, also when later attempts answer something
+else. The tests are in `Tests/AetherEngineTests/CrividDeadSourceTests.swift`.
