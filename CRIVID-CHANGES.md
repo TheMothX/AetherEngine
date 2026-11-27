@@ -21,3 +21,19 @@ changes. On 27 November 2026 it was moved to 7.76.0:
 - Changes 2, 3 and 4 are carried forward, rewritten against the 7.76.0 reader.
 
 ## Changes
+
+### 2. The host can ask what the origin last refused with (29 October 2026, carried to 7.76.0 27 November 2026)
+
+`Sources/AetherEngine/Demuxer/OriginRequestBudget.swift` (`lastRefusalStatus`, the status argument of
+`noteRefusalWitnessed`, `noteAccepted`, `recentRefusalStatus`), `Sources/AetherEngine/Demuxer/AVIOReader.swift`
+(`noteOriginRefusal` passes the status to the witness; `persistentReceivedResponse` and `settleTextNotice`
+call `noteAccepted`) and the new `Sources/AetherEngine/AetherEngine+CrividOriginRefusal.swift`
+(`AetherEngine.recentOriginRefusal(for:within:)`):
+
+A raw live source that is refused mid-session ends in a bare `liveSourceReset`, so the host cannot tell
+an account at its connection cap from a dead channel. Upstream stamps a live refusal as a witness with a
+time and no status. The witness now carries the status, an accepted answer clears it, and a public static
+function returns it when it is recent. A live 2xx with a short text body (AE#925) is not accepted until
+its body has been read: a notice is stamped 509, media is accepted. The Crivid player uses it to tell the
+user the account is in use on another device instead of handing the stream to a second player that the
+same panel refuses. The tests are in `Tests/AetherEngineTests/CrividOriginRefusalTests.swift`.

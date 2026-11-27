@@ -493,9 +493,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // reopen after it, for the quiet period (up to 15 s, and up to 10 s of waiting on each
             // request) over a refusal that clears in seconds. The books still carry the refusal, so
             // the engine's revive arm can tell a metered source from a lost one.
-            OriginRequestBudget.shared.noteRefusalWitnessed(for: refusing)
+            // CRIVID FORK: the witness carries the status, so the host can ask what refused it
+            // (`AetherEngine.recentOriginRefusal`). Upstream stamps the time only.
+            OriginRequestBudget.shared.noteRefusalWitnessed(for: refusing, status: status)
             if OriginRequestBudget.originKey(for: refusing) != OriginRequestBudget.originKey(for: url) {
-                OriginRequestBudget.shared.noteRefusalWitnessed(for: url)
+                OriginRequestBudget.shared.noteRefusalWitnessed(for: url, status: status)  // CRIVID FORK: status
             }
             return
         }
@@ -506,7 +508,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // engine asks about. Stamp the source URL as a witness, without moving its budget: the
         // proxy did not refuse us and should not be throttled for it.
         if OriginRequestBudget.originKey(for: refusing) != OriginRequestBudget.originKey(for: url) {
-            OriginRequestBudget.shared.noteRefusalWitnessed(for: url)
+            OriginRequestBudget.shared.noteRefusalWitnessed(for: url, status: status)  // CRIVID FORK: status
         }
     }
 
@@ -4743,6 +4745,14 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     ) -> Bool {
         let status = http.statusCode
         var isOK = status == 200 || status == 206
+        // CRIVID FORK: accepted again, so an earlier refusal no longer explains a failure. Live and VOD
+        // alike: a film opened right after live TV is refused by the lingering slot and then accepted,
+        // and must not read as "in use elsewhere" if it fails on its format. A live text 2xx is not an
+        // answer yet: its body decides (AE#925), and `settleTextNotice` accepts it if it is media.
+        if isOK, !(isLive && Self.isLiveTextNoticeCandidate(http)) {
+            OriginRequestBudget.shared.noteAccepted(for: respondedBy ?? requestURL())
+            OriginRequestBudget.shared.noteAccepted(for: url)
+        }
         var retryAfter: TimeInterval = 0
         if Self.isRateLimitStatus(status) {
             retryAfter = Self.parseRetryAfter(http)
@@ -4901,6 +4911,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private func settleTextNotice(_ body: Data, generation: Int) {
         let bytes = [UInt8](body)
         guard Self.isConnectionRefusalNotice(bytes) else {
+            // CRIVID FORK: the held text body was media after all, an accepted answer
+            // (`persistentReceivedResponse` left it out).
+            OriginRequestBudget.shared.noteAccepted(for: requestURL())
+            OriginRequestBudget.shared.noteAccepted(for: url)
             if !body.isEmpty { appendPersistentData(body, generation: generation) }
             return
         }
