@@ -37,3 +37,21 @@ function returns it when it is recent. A live 2xx with a short text body (AE#925
 its body has been read: a notice is stamped 509, media is accepted. The Crivid player uses it to tell the
 user the account is in use on another device instead of handing the stream to a second player that the
 same panel refuses. The tests are in `Tests/AetherEngineTests/CrividOriginRefusalTests.swift`.
+
+### 3. The host can ask how often a live source was cut and refused (29 October 2026, revised 30 October 2026, carried to 7.76.0 27 November 2026)
+
+`Sources/AetherEngine/Demuxer/AVIOReader.swift` (`isLiveDenialStatus`; calls to `noteLiveDenial` and
+`noteLiveAccepted` in `persistentReceivedResponse` and `settleTextNotice`),
+`Sources/AetherEngine/Demuxer/OriginRequestBudget.swift` (`liveDenials`, `liveDenialPending`,
+`noteLiveDenial`, `noteLiveAccepted`, `liveDenialCount`) and
+`Sources/AetherEngine/AetherEngine+CrividOriginRefusal.swift` (`AetherEngine.recentLiveDenials(for:within:)`):
+
+Measured on an Apple TV against an Xtream panel at its connection cap: the panel cuts the newest
+connection with a clean end every 11-44 s, refuses the reconnect with 403 and accepts the one 1-2 s
+later. The engine recovers in about a second, so nothing shows on screen while the other devices on the
+account stall, and the accepted answer clears the refusal of change 2. The budget counts live refusal
+rounds, a 403/429/509 or a text notice (AE#925) on a live source followed by an accepted live answer,
+stamped at the accept, and a public static function returns how many fell within a window. One outage
+with several refusals in a row is one round. A text notice's 2xx is not the accept that closes a round.
+The Crivid player tells the user the account is in use after three rounds within 120 s of the channel
+showing a picture. The tests are in `Tests/AetherEngineTests/CrividLiveDenialRoundTests.swift`.

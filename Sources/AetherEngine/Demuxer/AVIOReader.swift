@@ -414,6 +414,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         return status == 429 || status == 503 || status == 509
     }
 
+    /// CRIVID FORK: the statuses a live panel refuses an account at its cap with (403 measured on an
+    /// Xtream panel 29.10.2026; 429/509 as the rate-limit path reads them). 503 is left out: a server down.
+    static func isLiveDenialStatus(_ status: Int) -> Bool {
+        return status == 403 || status == 429 || status == 509
+    }
+
     /// AE#925: an Xtream panel at its connection cap answers a live request with HTTP 200 and a
     /// short `text/plain` notice ("CONNECTION LIMIT REACHED ..."). Taken as media, the notice went
     /// into the window, the connection ended, and the reconnect counted the bytes as progress and
@@ -4752,7 +4758,14 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         if isOK, !(isLive && Self.isLiveTextNoticeCandidate(http)) {
             OriginRequestBudget.shared.noteAccepted(for: respondedBy ?? requestURL())
             OriginRequestBudget.shared.noteAccepted(for: url)
+            // CRIVID FORK: an accepted live answer closes a refusal round (`noteLiveDenial` below).
+            if isLive { OriginRequestBudget.shared.noteLiveAccepted(for: url) }
         }
+        // CRIVID FORK: a live refusal goes in a log the next accept does not clear. Measured on an Apple TV
+        // against an Xtream panel at its cap (29.10.2026): it cuts the newest connection with a clean end
+        // after 11-44 s, answers the reconnect 403 and the one 1-2 s later 200. Each round is invisible on
+        // screen; the host counts the rounds (`AetherEngine.recentLiveDenials`) to tell the user.
+        if isLive, Self.isLiveDenialStatus(status) { OriginRequestBudget.shared.noteLiveDenial(for: url) }
         var retryAfter: TimeInterval = 0
         if Self.isRateLimitStatus(status) {
             retryAfter = Self.parseRetryAfter(http)
@@ -4915,6 +4928,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // (`persistentReceivedResponse` left it out).
             OriginRequestBudget.shared.noteAccepted(for: requestURL())
             OriginRequestBudget.shared.noteAccepted(for: url)
+            OriginRequestBudget.shared.noteLiveAccepted(for: url)  // CRIVID FORK: closes a refusal round
             if !body.isEmpty { appendPersistentData(body, generation: generation) }
             return
         }
@@ -4937,6 +4951,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             + "notice (\"\(Self.noticeExcerpt(bytes))\"); taking it as a connection-cap refusal, status=509 (AE#925)",
             category: .demux)
         noteOriginRefusal(status: 509, retryAfter: retryAfter > 0 ? retryAfter : nil)
+        OriginRequestBudget.shared.noteLiveDenial(for: url)  // CRIVID FORK: a text notice is a live refusal
         transfer?.cancelTransfer()
         transfer?.releaseOriginTicket()
     }
