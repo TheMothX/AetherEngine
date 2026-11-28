@@ -620,6 +620,25 @@ final class HLSLocalServer: @unchecked Sendable {
     static let requestHeadSeconds: TimeInterval = 10
     static let keepAliveIdleSeconds: TimeInterval = 60
 
+    /// CRIVID FORK (not upstream): requests one keep-alive connection serves before the server closes
+    /// it at a request boundary. CFNetwork keeps one `nw_activity` (plus a string) per transaction on a
+    /// reused connection for as long as that connection lives (`NWConcrete_nw_connection.activities`),
+    /// so AVPlayer's single connection to this server grew by about 290 B per request, two requests a
+    /// second, for the whole live session: measured in the tvOS simulator 28.11.2026, 2602 activities
+    /// after 23 minutes and linear, on 7.15.1 and 7.76.0 alike. Closing after every request was worse
+    /// (see `handleConnection`); closing every few minutes frees the list and costs one reconnect,
+    /// which AVPlayer already does after `keepAliveIdleSeconds`. 600 is about five minutes of live.
+    static let maxRequestsPerConnection = 600
+
+    /// CRIVID FORK: set on the connection's own thread while it answers its last request, so that
+    /// response says `Connection: close` and the client does not send the next request into a socket
+    /// that is about to close. A header built off that thread says keep-alive, as before.
+    private static let lastRequestKey = "com.crivid.hls.lastRequestOnConnection"
+    static var connectionHeaderLine: String {
+        Thread.current.threadDictionary[lastRequestKey] != nil
+            ? "Connection: close" : "Connection: keep-alive"
+    }
+
     /// Audit NET-13: one line per failed accept, when the process is out of descriptors, is a busy
     /// loop that floods the host's log ring. Failures back off and their line is rate limited.
     private static let acceptFailureBackoffMicroseconds: useconds_t = 100_000
@@ -647,14 +666,18 @@ final class HLSLocalServer: @unchecked Sendable {
     /// from the origin, and the master is whatever the origin served.
     init(provider: HLSSegmentProvider? = nil, subResourceBaseURL: URL? = nil,
          relay: HLSOriginRelay? = nil,
-         unauthenticatedHeadSeconds: TimeInterval = HLSLocalServer.unauthenticatedHeadSeconds) {
+         unauthenticatedHeadSeconds: TimeInterval = HLSLocalServer.unauthenticatedHeadSeconds,
+         maxRequestsPerConnection: Int = HLSLocalServer.maxRequestsPerConnection) {
         self.provider = provider
         self.subResourceBaseURL = subResourceBaseURL
         self.relay = relay
         self.unauthenticatedHeadDeadline = unauthenticatedHeadSeconds
+        self.requestsPerConnectionCap = maxRequestsPerConnection
     }
 
     private let unauthenticatedHeadDeadline: TimeInterval
+    /// CRIVID FORK: see `maxRequestsPerConnection`.
+    private let requestsPerConnectionCap: Int
 
     /// Allows `origin` on the relay and returns the address standing in for it, for a player
     /// pointed at the relay rather than at a provider's playlists. Grants no credentials: that is
@@ -915,7 +938,12 @@ final class HLSLocalServer: @unchecked Sendable {
         // Every request that comes back true passed the session token check in `processRequest`,
         // so after the first one the connection has shown it was handed a URL by this engine.
         var authenticated = false
+        // CRIVID FORK: see `maxRequestsPerConnection`. Counted at the request boundary, after the
+        // response is out, so no answer is ever cut. The last one says `Connection: close`, and the
+        // client opens a new connection for the next.
+        var served = 0
         while true {
+            if served >= requestsPerConnectionCap { return }
             stateLock.lock()
             let stopping = shouldStop
             stateLock.unlock()
@@ -925,8 +953,13 @@ final class HLSLocalServer: @unchecked Sendable {
                 : acceptedAt + unauthenticatedHeadDeadline
             guard let request = readHTTPRequest(
                 fd, firstByteDeadline: firstByteDeadline, authenticated: authenticated) else { return }
-            guard processRequest(request, on: fd, authenticated: authenticated) else { return }
+            let last = served + 1 >= requestsPerConnectionCap
+            if last { Thread.current.threadDictionary[Self.lastRequestKey] = true }
+            let answered = processRequest(request, on: fd, authenticated: authenticated)
+            if last { Thread.current.threadDictionary[Self.lastRequestKey] = nil }
+            guard answered else { return }
             authenticated = true
+            served += 1
         }
     }
 
@@ -1467,7 +1500,7 @@ final class HLSLocalServer: @unchecked Sendable {
         header += "Transfer-Encoding: chunked\r\n"
         header += "Access-Control-Allow-Origin: *\r\n"
         header += "Cache-Control: no-cache\r\n"
-        header += "Connection: keep-alive\r\n\r\n"
+        header += "\(Self.connectionHeaderLine)\r\n\r\n"  // CRIVID FORK: see maxRequestsPerConnection
         return Data(header.utf8)
     }
 
@@ -1538,7 +1571,7 @@ final class HLSLocalServer: @unchecked Sendable {
             header += "Access-Control-Allow-Origin: *\r\n"
             header += "Cache-Control: no-cache\r\n"
         }
-        header += "Connection: keep-alive\r\n\r\n"
+        header += "\(Self.connectionHeaderLine)\r\n\r\n"  // CRIVID FORK: see maxRequestsPerConnection
         return Data(header.utf8)
     }
 
@@ -1628,7 +1661,7 @@ final class HLSLocalServer: @unchecked Sendable {
         }
         header += "Accept-Ranges: bytes\r\n"
         header += "Cache-Control: no-cache\r\n"
-        header += "Connection: keep-alive\r\n\r\n"
+        header += "\(Self.connectionHeaderLine)\r\n\r\n"  // CRIVID FORK: see maxRequestsPerConnection
         return header
     }
 
@@ -1671,7 +1704,7 @@ final class HLSLocalServer: @unchecked Sendable {
         header += "Content-Length: 0\r\n"
         header += "Retry-After: 1\r\n"
         header += "Cache-Control: no-cache\r\n"
-        header += "Connection: keep-alive\r\n\r\n"
+        header += "\(Self.connectionHeaderLine)\r\n\r\n"  // CRIVID FORK: see maxRequestsPerConnection
         EngineLog.emit("[HLSLocalServer] -> 503 \(path) reason=\(reason)",
                        category: .hlsServer)
         return writeAll(fd: fd, data: Data(header.utf8), path: path)

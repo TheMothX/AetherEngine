@@ -74,3 +74,21 @@ text 2xx is not an answer until its body is read, AE#925), and the host can ask 
 later. The Crivid player uses it to skip its second player for such a channel. Accepted cost: one
 404/410 at byte 0 with no accepted answer after it is enough, also when later attempts answer something
 else. The tests are in `Tests/AetherEngineTests/CrividDeadSourceTests.swift`.
+
+### 5. AVPlayer's keep-alive connection to the local HLS server is closed after 600 requests (28 November 2026)
+
+`Sources/AetherEngine/Network/HLSLocalServer.swift` (`maxRequestsPerConnection`, the
+`maxRequestsPerConnection` argument of `init`, `requestsPerConnectionCap`, `connectionHeaderLine`, the
+count in `handleConnection`, and the `Connection` line of the four response headers):
+
+CFNetwork keeps one `nw_activity` and a string per HTTP transaction on a reused connection for as long
+as the connection lives (`NWConcrete_nw_connection.activities`, found with `leaks --traceTree` on a
+memgraph). AVPlayer fetches the live playlist and segments from this server about twice a second over
+one keep-alive connection, so a live channel grew the app by about 290 B per request for as long as it
+played: in the tvOS simulator 28 November 2026, 2602 activities after 23 minutes on one channel,
+linear, on 7.15.1 and 7.76.0 alike. Upstream's note in `handleConnection` records that closing after
+every request was worse (2026-05-20). The server now closes a connection at a request boundary, after
+its response is out, once it has answered 600 requests (about five minutes of live). That last response
+says `Connection: close`, so the player does not send its next request into the closing socket; it opens
+a new connection, as it already does after `keepAliveIdleSeconds`. The test is
+`keepAliveClosesAtRequestCap` in `Tests/AetherEngineTests/HLSLocalServerSlowPeerTests.swift`.

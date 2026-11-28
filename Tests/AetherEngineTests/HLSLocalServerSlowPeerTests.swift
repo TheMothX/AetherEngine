@@ -57,6 +57,35 @@ struct HLSLocalServerSlowPeerTests {
                 "the second request on an authenticated keep-alive connection was not answered")
     }
 
+    /// CRIVID FORK: CFNetwork keeps one `nw_activity` per transaction on a reused connection for as
+    /// long as it lives, so one endless keep-alive grows the client without bound. The server closes
+    /// a connection at a request boundary after `maxRequestsPerConnection` answered requests.
+    @Test("A keep-alive connection is closed after its request cap, every answer intact")
+    func keepAliveClosesAtRequestCap() async throws {
+        let server = HLSLocalServer(provider: StubProvider(), unauthenticatedHeadSeconds: 2,
+                                    maxRequestsPerConnection: 3)
+        try server.start()
+        defer { server.stop() }
+
+        let fd = try #require(Self.connect(port: server.port, host: "127.0.0.1"))
+        defer { close(fd) }
+        let path = "/\(server.pathToken)/media.m3u8"
+        for i in 1 ... 3 {
+            let head = await Self.onOwnThread { Self.requestHead(fd: fd, path: path) }
+            #expect(head.hasPrefix("HTTP/1.1 200"), "request \(i) of 3 was not answered in full: \(head)")
+            // The last answer tells the client not to reuse the connection, so it never sends the
+            // next request into a socket that is about to close.
+            #expect(head.contains(i == 3 ? "Connection: close" : "Connection: keep-alive"),
+                    "request \(i) of 3 carried the wrong Connection header: \(head)")
+        }
+        #expect(await Self.onOwnThread { Self.peerCloses(fd: fd, within: 20) },
+                "the connection stayed open past its request cap")
+
+        // The default is a cap, not a close per request (upstream measured that as worse).
+        #expect(HLSLocalServer.maxRequestsPerConnection >= 100)
+        #expect(HLSLocalServer.maxRequestsPerConnection <= 2000)
+    }
+
     @Test("LAN peers cannot take the slots kept for loopback",
           .enabled(if: HLSLocalServer.localActiveIPAddress() != nil))
     func lanPeersLeaveLoopbackSlots() async throws {
@@ -191,6 +220,31 @@ struct HLSLocalServerSlowPeerTests {
             guard bodySoFar >= length else { continue }
             let parts = (head.components(separatedBy: "\r\n").first ?? "").split(separator: " ")
             return parts.count >= 2 ? (Int(parts[1]) ?? 0) : 0
+        }
+    }
+
+    /// CRIVID FORK: the response head of one GET on `fd` once its body is complete, "" on failure.
+    private static func requestHead(fd: Int32, path: String) -> String {
+        var timeout = timeval(tv_sec: 120, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        let request = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        let sent = Array(request.utf8).withUnsafeBytes { send(fd, $0.baseAddress, $0.count, 0) }
+        guard sent > 0 else { return "" }
+        var received = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = recv(fd, &chunk, chunk.count, 0)
+            guard n > 0 else { return "" }
+            received.append(chunk, count: n)
+            guard let text = String(data: received, encoding: .utf8),
+                  let headEnd = text.range(of: "\r\n\r\n") else { continue }
+            let head = String(text[..<headEnd.lowerBound])
+            let length = head.components(separatedBy: "\r\n")
+                .first { $0.lowercased().hasPrefix("content-length:") }
+                .flatMap { Int($0.split(separator: ":")[1].trimmingCharacters(in: .whitespaces)) } ?? 0
+            let bodySoFar = received.count - text[..<headEnd.upperBound].utf8.count
+            guard bodySoFar >= length else { continue }
+            return head
         }
     }
 
