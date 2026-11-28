@@ -92,3 +92,12 @@ its response is out, once it has answered 600 requests (about five minutes of li
 says `Connection: close`, so the player does not send its next request into the closing socket; it opens
 a new connection, as it already does after `keepAliveIdleSeconds`. The test is
 `keepAliveClosesAtRequestCap` in `Tests/AetherEngineTests/HLSLocalServerSlowPeerTests.swift`.
+
+Known exception: the early chunked header a slow segment serve sends from the provider's `onSlow`
+callback (`mediaSegmentSource(at:onSlow:)` in `handleRequest`) is built on that callback's queue, not on
+the connection's thread, so `connectionHeaderLine` does not see `lastRequestKey` there and the header
+always says `Connection: keep-alive`. When the 600th request on a connection is such a slow segment, the
+player is told to keep the connection and the server closes it after that response anyway. The client
+then sends its next request into a closed socket once, gets a reset, and retries on a new connection, as
+it does after any server-side close. Not measured on a device; left as is because the alternative is to
+thread the flag through the slow-serve callback for an event that happens at most once per five minutes.
